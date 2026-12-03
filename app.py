@@ -20,7 +20,9 @@ from google.genai import types
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]      # token que te da @BotFather
 SHEET_CSV_URLS = [u.strip() for u in os.environ["SHEET_CSV_URLS"].split(",") if u.strip()]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+# Modelos de reserva si el principal no existe o se queda sin cuota gratuita
+MODELOS_RESERVA = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")  # recomendado: comprueba que los mensajes vienen de Telegram
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")   # contraseña para /setup y /webhookinfo (sin ella, quedan bloqueadas)
@@ -109,11 +111,18 @@ def preguntar_ia(chat_id: int, texto: str, imagen: bytes | None = None, mime: st
     partes.append(types.Part(text=texto or "Analiza esta actividad y compárala con lo que tenía planificado."))
     contents.append(types.Content(role="user", parts=partes))
 
-    resp = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=contents,
-        config=types.GenerateContentConfig(system_instruction=instrucciones_sistema()),
-    )
+    config = types.GenerateContentConfig(system_instruction=instrucciones_sistema())
+    modelos = [GEMINI_MODEL] + [m for m in MODELOS_RESERVA if m != GEMINI_MODEL]
+    for n, modelo in enumerate(modelos):
+        try:
+            resp = client.models.generate_content(model=modelo, contents=contents, config=config)
+            break
+        except Exception as e:
+            codigo = getattr(e, "code", None)
+            if codigo in (404, 429) and n < len(modelos) - 1:
+                print(f"Modelo {modelo} no disponible ({codigo}), probando {modelos[n + 1]}")
+                continue
+            raise
     respuesta = (resp.text or "No he podido generar respuesta.").strip()
 
     historial.append(("user", ("[Captura de actividad] " if imagen else "") + (texto or "")))

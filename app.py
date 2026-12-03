@@ -1,13 +1,10 @@
 """
-Bot de WhatsApp - Entrenador personal con IA
+Bot de Telegram - Entrenador personal con IA (versión Vercel + Gemini)
 Lee tu plan de entrenamiento de Google Sheets, entiende texto y capturas
 de actividades (Strava, Garmin...) y responde con Gemini.
-
-Versión para Vercel.
 """
 import os
 import hmac
-import hashlib
 import threading
 import collections
 from datetime import datetime
@@ -19,25 +16,24 @@ from google import genai
 from google.genai import types
 
 # ---------------- Configuración (variables de entorno) ----------------
-WA_TOKEN = os.environ["WHATSAPP_TOKEN"]            # token de acceso de Meta
-PHONE_NUMBER_ID = os.environ["PHONE_NUMBER_ID"]    # ID del número del bot (panel de Meta)
-# Opcional: lista de números permitidos separados por comas (sin +). Vacío = responde a cualquiera.
-ALLOWED_NUMBERS = {n.strip().lstrip("+") for n in os.environ.get("ALLOWED_NUMBERS", "").split(",") if n.strip()}
+TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]      # token que te da @BotFather
 SHEET_CSV_URLS = [u.strip() for u in os.environ["SHEET_CSV_URLS"].split(",") if u.strip()]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
-GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v23.0")  # pon la que salga en tu panel de Meta
-APP_SECRET = os.environ.get("APP_SECRET", "")      # recomendado: verifica que los mensajes vienen de Meta
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")  # recomendado: comprueba que los mensajes vienen de Telegram
+# Opcional: usuarios permitidos, separados por comas. Vale el ID numérico o el @usuario.
+# Vacío = responde a cualquiera que le escriba.
+ALLOWED_USERS = {u.strip().lstrip("@").lower() for u in os.environ.get("ALLOWED_USERS", "").split(",") if u.strip()}
 
 TZ = ZoneInfo("Europe/Madrid")
-GRAPH = f"https://graph.facebook.com/{GRAPH_VERSION}"
-HEADERS_WA = {"Authorization": f"Bearer {WA_TOKEN}"}
+API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+FILE_API = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}"
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 app = Flask(__name__)
 
-historiales = collections.defaultdict(lambda: collections.deque(maxlen=12))  # memoria corta por número (en Vercel se pierde al reciclarse)
-vistos = collections.deque(maxlen=300)     # evita responder dos veces al mismo mensaje
+historiales = collections.defaultdict(lambda: collections.deque(maxlen=12))  # memoria corta por chat (en Vercel se pierde al reciclarse)
+vistos = collections.deque(maxlen=300)  # evita responder dos veces al mismo mensaje
 lock = threading.Lock()
 
 
@@ -70,38 +66,37 @@ Cómo debes actuar:
   distancia, ritmo, desnivel, pulso. Di qué ha ido bien y 1-3 cosas concretas a mejorar.
 - Usa las estadísticas del plan para hablar de carga semanal, progresión y cumplimiento.
 - Si algo no está en el plan, dilo; no te inventes datos.
-- Respuestas cortas, aptas para WhatsApp (máximo unas 10 líneas, sin tablas).
+- Respuestas cortas para un chat de móvil (máximo unas 10 líneas), en texto plano:
+  sin tablas, sin asteriscos ni markdown. Puedes usar algún emoji.
 - Si menciono dolor o posible lesión, recomienda parar y consultar a un profesional."""
 
 
-# ---------------- WhatsApp ----------------
-def enviar(destino: str, texto: str):
-    for i in range(0, len(texto), 4000):  # límite de WhatsApp ~4096 caracteres
-        r = requests.post(
-            f"{GRAPH}/{PHONE_NUMBER_ID}/messages",
-            headers=HEADERS_WA,
-            json={
-                "messaging_product": "whatsapp",
-                "to": destino,
-                "type": "text",
-                "text": {"body": texto[i:i + 4000]},
-            },
-            timeout=20,
-        )
+# ---------------- Telegram ----------------
+def enviar(chat_id: int, texto: str):
+    for i in range(0, len(texto), 4000):  # límite de Telegram: 4096 caracteres
+        r = requests.post(f"{API}/sendMessage",
+                          json={"chat_id": chat_id, "text": texto[i:i + 4000]}, timeout=20)
         if r.status_code >= 300:
             print("Error enviando:", r.status_code, r.text)
 
 
-def descargar_media(media_id: str):
-    info = requests.get(f"{GRAPH}/{media_id}", headers=HEADERS_WA, timeout=20).json()
-    r = requests.get(info["url"], headers=HEADERS_WA, timeout=30)
+def escribiendo(chat_id: int):
+    try:
+        requests.post(f"{API}/sendChatAction", json={"chat_id": chat_id, "action": "typing"}, timeout=5)
+    except Exception:
+        pass
+
+
+def descargar_archivo(file_id: str) -> bytes:
+    info = requests.get(f"{API}/getFile", params={"file_id": file_id}, timeout=20).json()
+    r = requests.get(f"{FILE_API}/{info['result']['file_path']}", timeout=30)
     r.raise_for_status()
-    return r.content, info.get("mime_type", "image/jpeg")
+    return r.content
 
 
 # ---------------- IA ----------------
-def preguntar_ia(numero: str, texto: str, imagen: bytes | None = None, mime: str | None = None) -> str:
-    historial = historiales[numero]
+def preguntar_ia(chat_id: int, texto: str, imagen: bytes | None = None, mime: str | None = None) -> str:
+    historial = historiales[chat_id]
     contents = [
         types.Content(role=rol, parts=[types.Part(text=t)]) for rol, t in list(historial)
     ]
@@ -123,30 +118,48 @@ def preguntar_ia(numero: str, texto: str, imagen: bytes | None = None, mime: str
     return respuesta
 
 
+def autorizado(usuario: dict) -> bool:
+    if not ALLOWED_USERS:
+        return True
+    return (str(usuario.get("id", "")) in ALLOWED_USERS
+            or (usuario.get("username") or "").lower() in ALLOWED_USERS)
+
+
 def procesar(msg: dict):
-    numero = msg["from"]  # se responde siempre a quien escribe
+    chat_id = msg["chat"]["id"]  # se responde siempre a quien escribe
     with lock:
         try:
-            tipo = msg.get("type")
             imagen = mime = None
-            if tipo == "text":
-                texto = msg["text"]["body"]
-            elif tipo == "image":
-                imagen, mime = descargar_media(msg["image"]["id"])
-                texto = msg["image"].get("caption", "")
+            if "text" in msg:
+                texto = msg["text"]
+            elif "photo" in msg:
+                imagen = descargar_archivo(msg["photo"][-1]["file_id"])  # la de mayor resolución
+                mime = "image/jpeg"
+                texto = msg.get("caption", "")
+            elif msg.get("document", {}).get("mime_type", "").startswith("image/"):
+                imagen = descargar_archivo(msg["document"]["file_id"])
+                mime = msg["document"]["mime_type"]
+                texto = msg.get("caption", "")
             else:
-                enviar(numero, "De momento entiendo texto y capturas de pantalla 📸")
+                enviar(chat_id, "De momento entiendo texto y capturas de pantalla 📸")
                 return
 
-            if texto.strip().lower() in ("reset", "/reset"):
-                historiales[numero].clear()
-                enviar(numero, "Conversación reiniciada ✅")
+            comando = texto.strip().lower()
+            if comando == "/start":
+                enviar(chat_id, "¡Hola! Soy tu entrenador 🏃\n"
+                                "Pregúntame qué te toca hoy o mándame una captura de tu actividad.\n"
+                                "Escribe /reset para empezar la conversación de cero.")
+                return
+            if comando in ("reset", "/reset"):
+                historiales[chat_id].clear()
+                enviar(chat_id, "Conversación reiniciada ✅")
                 return
 
-            enviar(numero, preguntar_ia(numero, texto, imagen, mime))
+            escribiendo(chat_id)
+            enviar(chat_id, preguntar_ia(chat_id, texto, imagen, mime))
         except Exception as e:
             print("Error procesando:", repr(e))
-            enviar(numero, "⚠️ Algo ha fallado. Prueba otra vez en un momento.")
+            enviar(chat_id, "⚠️ Algo ha fallado. Prueba otra vez en un momento.")
 
 
 # ---------------- Rutas web ----------------
@@ -155,33 +168,34 @@ def salud():
     return "ok", 200
 
 
-@app.get("/webhook")
-def verificar():
-    # Sin verify token: se acepta cualquier verificación de Meta.
-    # La seguridad real la da APP_SECRET, que comprueba la firma de cada mensaje.
-    if request.args.get("hub.mode") == "subscribe":
-        return request.args.get("hub.challenge", ""), 200
-    return "Forbidden", 403
+@app.get("/setup")
+def setup():
+    """Abre https://TU-PROYECTO.vercel.app/setup una vez para conectar el bot con Telegram."""
+    url = request.url_root.replace("http://", "https://").rstrip("/") + "/webhook"
+    datos = {"url": url, "allowed_updates": ["message"], "drop_pending_updates": True}
+    if WEBHOOK_SECRET:
+        datos["secret_token"] = WEBHOOK_SECRET
+    r = requests.post(f"{API}/setWebhook", json=datos, timeout=20).json()
+    if r.get("ok"):
+        return f"✅ Bot conectado. Telegram enviará los mensajes a {url}", 200
+    return f"❌ Error: {r.get('description')}", 500
 
 
 @app.post("/webhook")
 def recibir():
-    if APP_SECRET:
-        firma = request.headers.get("X-Hub-Signature-256", "")
-        esperada = "sha256=" + hmac.new(APP_SECRET.encode(), request.get_data(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(firma, esperada):
+    if WEBHOOK_SECRET:
+        recibido = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(recibido, WEBHOOK_SECRET):
             return "Forbidden", 403
 
-    data = request.get_json(silent=True) or {}
-    for entry in data.get("entry", []):
-        for change in entry.get("changes", []):
-            for msg in change.get("value", {}).get("messages", []):
-                if msg.get("id") in vistos:
-                    continue  # nunca responder dos veces al mismo mensaje
-                if ALLOWED_NUMBERS and msg.get("from") not in ALLOWED_NUMBERS:
-                    continue  # número no autorizado
-                vistos.append(msg["id"])
-                procesar(msg)  # en Vercel se procesa antes de responder (la función se congela al terminar)
+    update = request.get_json(silent=True) or {}
+    msg = update.get("message")
+    if not msg or update.get("update_id") in vistos:
+        return "ok", 200
+    vistos.append(update.get("update_id"))
+    if not autorizado(msg.get("from", {})):
+        return "ok", 200  # usuario no autorizado: se ignora
+    procesar(msg)  # en Vercel se procesa antes de responder (la función se congela al terminar)
     return "ok", 200
 
 

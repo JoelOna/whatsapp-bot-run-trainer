@@ -7,11 +7,12 @@ import os
 import hmac
 import threading
 import collections
-from datetime import datetime
+import functools
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import requests
-from flask import Flask, request
+from flask import Flask, request, Response
 from google import genai
 from google.genai import types
 
@@ -21,6 +22,8 @@ SHEET_CSV_URLS = [u.strip() for u in os.environ["SHEET_CSV_URLS"].split(",") if 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")  # recomendado: comprueba que los mensajes vienen de Telegram
+ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")   # contraseña para /setup y /webhookinfo (sin ella, quedan bloqueadas)
 # Opcional: usuarios permitidos, separados por comas. Vale el ID numérico o el @usuario.
 # Vacío = responde a cualquiera que le escriba.
 ALLOWED_USERS = {u.strip().lstrip("@").lower() for u in os.environ.get("ALLOWED_USERS", "").split(",") if u.strip()}
@@ -162,13 +165,59 @@ def procesar(msg: dict):
             enviar(chat_id, "⚠️ Algo ha fallado. Prueba otra vez en un momento.")
 
 
+# ---------------- Acceso privado ----------------
+def solo_admin(vista):
+    """Pide usuario y contraseña (ADMIN_USER / ADMIN_PASSWORD) antes de abrir la página."""
+    @functools.wraps(vista)
+    def envoltorio(*args, **kwargs):
+        if not ADMIN_PASSWORD:
+            return "🔒 Página desactivada: define ADMIN_PASSWORD en Vercel.", 403
+        auth = request.authorization
+        if (not auth
+                or not hmac.compare_digest(auth.username or "", ADMIN_USER)
+                or not hmac.compare_digest(auth.password or "", ADMIN_PASSWORD)):
+            return Response("🔒 Acceso restringido", 401,
+                            {"WWW-Authenticate": 'Basic realm="Bot entrenador", charset="UTF-8"'})
+        return vista(*args, **kwargs)
+    return envoltorio
+
+
 # ---------------- Rutas web ----------------
 @app.get("/")
 def salud():
     return "ok", 200
 
 
+@app.get("/webhookinfo")
+@solo_admin
+def webhookinfo():
+    """Estado de la conexión con Telegram (equivale a getWebhookInfo, sin exponer el token)."""
+    r = requests.get(f"{API}/getWebhookInfo", timeout=20).json()
+    if not r.get("ok"):
+        return f"❌ Error de Telegram: {r.get('description')}", 500
+    i = r["result"]
+
+    def fecha(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).astimezone(TZ).strftime("%d/%m/%Y %H:%M:%S") if ts else "—"
+
+    lineas = [
+        "Estado del bot de Telegram",
+        "",
+        f"Conectado:              {'✅ sí' if i.get('url') else '❌ no (abre /setup)'}",
+        f"URL del webhook:        {i.get('url') or '—'}",
+        f"Mensajes pendientes:    {i.get('pending_update_count', 0)}",
+        f"Último error:           {i.get('last_error_message') or 'ninguno ✅'}",
+        f"Fecha último error:     {fecha(i.get('last_error_date'))}",
+        f"Usa clave secreta:      {'sí' if WEBHOOK_SECRET else 'no (recomendado poner WEBHOOK_SECRET)'}",
+        f"Tipos de mensaje:       {', '.join(i.get('allowed_updates', [])) or 'todos'}",
+        f"Conexiones máximas:     {i.get('max_connections', '—')}",
+        f"IP:                     {i.get('ip_address', '—')}",
+    ]
+    return Response("\n".join(lineas), 200, {"Content-Type": "text/plain; charset=utf-8"})
+
+
 @app.get("/setup")
+@solo_admin
 def setup():
     """Abre https://TU-PROYECTO.vercel.app/setup una vez para conectar el bot con Telegram."""
     url = request.url_root.replace("http://", "https://").rstrip("/") + "/webhook"

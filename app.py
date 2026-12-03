@@ -31,6 +31,27 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")   # contraseña para /setu
 # Vacío = responde a cualquiera que le escriba.
 ALLOWED_USERS = {u.strip().lstrip("@").lower() for u in os.environ.get("ALLOWED_USERS", "").split(",") if u.strip()}
 
+# Preguntas rápidas que aparecen como botones con /preguntas.
+# Puedes cambiarlas aquí o con la variable PREGUNTAS (separadas por "|").
+PREGUNTAS_POR_DEFECTO = [
+    "🏃 ¿Qué entrenamiento me toca hoy?",
+    "📅 ¿Qué me toca mañana?",
+    "🗓️ ¿Cómo es mi semana de entrenamientos?",
+    "📊 ¿Cuántos km y desnivel llevo esta semana?",
+    "✅ ¿Cómo voy de cumplimiento del plan este mes?",
+    "🎯 ¿Cómo voy de cara a mi próxima carrera?",
+    "💡 Dame un consejo para mejorar según mis últimos entrenamientos",
+]
+PREGUNTAS = [p.strip() for p in os.environ.get("PREGUNTAS", "").split("|") if p.strip()] or PREGUNTAS_POR_DEFECTO
+
+# Menú de comandos que aparece al pulsar "/" en Telegram (se registra al abrir /setup)
+COMANDOS = [
+    {"command": "preguntas", "description": "Ver preguntas rápidas"},
+    {"command": "reset", "description": "Empezar la conversación de cero"},
+    {"command": "ocultar", "description": "Ocultar los botones de preguntas"},
+    {"command": "start", "description": "Mensaje de bienvenida"},
+]
+
 TZ = ZoneInfo("Europe/Madrid")
 API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}"
@@ -78,10 +99,13 @@ Cómo debes actuar:
 
 
 # ---------------- Telegram ----------------
-def enviar(chat_id: int, texto: str):
-    for i in range(0, len(texto), 4000):  # límite de Telegram: 4096 caracteres
-        r = requests.post(f"{API}/sendMessage",
-                          json={"chat_id": chat_id, "text": texto[i:i + 4000]}, timeout=20)
+def enviar(chat_id: int, texto: str, botones: dict | None = None):
+    trozos = [texto[i:i + 4000] for i in range(0, len(texto), 4000)] or [""]  # límite de Telegram: 4096
+    for n, trozo in enumerate(trozos):
+        datos = {"chat_id": chat_id, "text": trozo}
+        if botones and n == len(trozos) - 1:
+            datos["reply_markup"] = botones
+        r = requests.post(f"{API}/sendMessage", json=datos, timeout=20)
         if r.status_code >= 300:
             print("Error enviando:", r.status_code, r.text)
 
@@ -169,11 +193,24 @@ def procesar(msg: dict):
                 enviar(chat_id, "De momento entiendo texto y capturas de pantalla 📸")
                 return
 
-            comando = texto.strip().lower()
+            comando = texto.strip().lower().split("@")[0]  # "/preguntas@mi_bot" -> "/preguntas"
             if comando == "/start":
                 enviar(chat_id, "¡Hola! Soy tu entrenador 🏃\n"
                                 "Pregúntame qué te toca hoy o mándame una captura de tu actividad.\n"
-                                "Escribe /reset para empezar la conversación de cero.")
+                                "• /preguntas → preguntas rápidas con botones\n"
+                                "• /reset → empezar la conversación de cero")
+                return
+            if comando in ("/preguntas", "preguntas"):
+                enviar(chat_id, "Elige una pregunta 👇 (o escribe la tuya)", {
+                    "keyboard": [[{"text": p}] for p in PREGUNTAS],
+                    "resize_keyboard": True,
+                    "one_time_keyboard": True,
+                    "input_field_placeholder": "Elige o escribe tu pregunta",
+                })
+                return
+            if comando in ("/ocultar", "ocultar"):
+                enviar(chat_id, "Botones ocultos. Escribe /preguntas para volver a verlos.",
+                       {"remove_keyboard": True})
                 return
             if comando in ("reset", "/reset"):
                 historiales[chat_id].clear()
@@ -254,7 +291,9 @@ def setup():
         datos["secret_token"] = WEBHOOK_SECRET
     r = requests.post(f"{API}/setWebhook", json=datos, timeout=20).json()
     if r.get("ok"):
-        return f"✅ Bot conectado. Telegram enviará los mensajes a {url}", 200
+        c = requests.post(f"{API}/setMyCommands", json={"commands": COMANDOS}, timeout=20).json()
+        menu = "✅ Menú de comandos registrado" if c.get("ok") else f"⚠️ Menú no registrado: {c.get('description')}"
+        return f"✅ Bot conectado. Telegram enviará los mensajes a {url}\n{menu}", 200
     return f"❌ Error: {r.get('description')}", 500
 
 

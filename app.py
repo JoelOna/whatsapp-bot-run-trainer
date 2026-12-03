@@ -5,6 +5,7 @@ de actividades (Strava, Garmin...) y responde con Gemini.
 """
 import os
 import hmac
+import time
 import threading
 import collections
 import functools
@@ -113,16 +114,28 @@ def preguntar_ia(chat_id: int, texto: str, imagen: bytes | None = None, mime: st
 
     config = types.GenerateContentConfig(system_instruction=instrucciones_sistema())
     modelos = [GEMINI_MODEL] + [m for m in MODELOS_RESERVA if m != GEMINI_MODEL]
-    for n, modelo in enumerate(modelos):
-        try:
-            resp = client.models.generate_content(model=modelo, contents=contents, config=config)
+    # 404 = no existe, 429 = sin cuota -> siguiente modelo
+    # 500/503 = saturado -> un reintento tras 2 s y, si sigue, siguiente modelo
+    resp, ultimo_error = None, None
+    for modelo in modelos:
+        for intento in range(2):
+            try:
+                resp = client.models.generate_content(model=modelo, contents=contents, config=config)
+                break
+            except Exception as e:
+                codigo = getattr(e, "code", None)
+                if codigo not in (404, 429, 500, 503):
+                    raise
+                ultimo_error = e
+                print(f"Modelo {modelo} no disponible ({codigo}), intento {intento + 1}")
+                if codigo in (404, 429):
+                    break  # no tiene sentido reintentar este modelo
+                if intento == 0:
+                    time.sleep(2)
+        if resp is not None:
             break
-        except Exception as e:
-            codigo = getattr(e, "code", None)
-            if codigo in (404, 429) and n < len(modelos) - 1:
-                print(f"Modelo {modelo} no disponible ({codigo}), probando {modelos[n + 1]}")
-                continue
-            raise
+    if resp is None:
+        raise ultimo_error
     respuesta = (resp.text or "No he podido generar respuesta.").strip()
 
     historial.append(("user", ("[Captura de actividad] " if imagen else "") + (texto or "")))
@@ -171,7 +184,13 @@ def procesar(msg: dict):
             enviar(chat_id, preguntar_ia(chat_id, texto, imagen, mime))
         except Exception as e:
             print("Error procesando:", repr(e))
-            enviar(chat_id, "⚠️ Algo ha fallado. Prueba otra vez en un momento.")
+            codigo = getattr(e, "code", None)
+            if codigo in (500, 503):
+                enviar(chat_id, "😮‍💨 Gemini está saturado ahora mismo. Prueba otra vez en unos minutos.")
+            elif codigo == 429:
+                enviar(chat_id, "⏳ Se ha agotado la cuota gratuita de Gemini por ahora. Prueba más tarde.")
+            else:
+                enviar(chat_id, "⚠️ Algo ha fallado. Prueba otra vez en un momento.")
 
 
 # ---------------- Acceso privado ----------------
